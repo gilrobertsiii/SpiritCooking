@@ -1,0 +1,27 @@
+/// Process configuration from environment (Umbrel / docker-compose).
+namespace spiritcooking.config
+
+pub fn data_dir() -> str {
+    std.sys.env("SPIRIT_DATA_DIR") ?? "./data"
+}
+
+pub fn db_path() -> str {
+    data_dir() + "/spiritcooking.db"
+}
+
+pub fn listen_port() -> u16 {
+    let raw: str = std.sys.env("SPIRIT_PORT") ?? "8080"
+    std.num.parse_u16(raw) catch { .. => 8080u16 }
+}
+
+pub fn kroger_token() -> str {
+    std.sys.env("KROGER_API_TOKEN") ?? ""
+}
+
+pub fn fdc_api_key() -> str {
+    std.sys.env("FDC_API_KEY") ?? ""
+}
+
+pub fn openrouter_api_key() -> str {
+    std.sys.env("OPENROUTER_API_KEY") ?? ""
+}

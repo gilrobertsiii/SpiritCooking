@@ -1,0 +1,22 @@
+manifestVersion: 1
+id: spiritcooking
+category: lifestyle
+name: SpiritCooking
+version: 1.0.0
+tagline: Home food inventory, dinner calendar, and grocery envelope
+description: >
+  Track lots with cost and dates, plan dinners for your household, cook with leftover
+  accounting, score Kroger deals against your own averages, and export a JIT shopping list.
+releaseNotes: Initial v1 — all-Blood self-hosted app.
+
+developer: SpiritCooking
+website: https://github.com/gilbertroberts/SpiritCooking
+repo: https://github.com/gilbertroberts/SpiritCooking
+support: https://github.com/gilbertroberts/SpiritCooking/issues
+
+port: 8080
+gallery: []
+path: /
+
+submitter: local
+submission: https://github.com/gilbertroberts/SpiritCooking

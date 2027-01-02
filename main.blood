@@ -1,0 +1,40 @@
+/// SpiritCooking v1 entrypoint — HTTP server on SPIRIT_PORT (default 8080).
+namespace spiritcooking
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code: u8 = try {
+            std.sys.Stdio.eprintln("SpiritCooking starting")
+            let path: str = spiritcooking.config.db_path()
+            provide { sql.sqlite.Open(path, .{ wal: true }) } {
+                spiritcooking.db.migrate()?
+                provide { std.sys.Clock.Live, tls.Disabled, http.Client.Host } {
+                    spiritcooking.db.seed_if_empty()?
+                    provide { spiritcooking.app.AppService(move "http://127.0.0.1:8080") } {
+                        let port: u16 = spiritcooking.config.listen_port()
+                        std.sys.Stdio.eprintln("listening on http://0.0.0.0:${port}")
+                        try {
+                            http.serve(port.to_u64())?
+                            0u8
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("failed to bind HTTP port")
+                                1u8
+                            }
+                            err => {
+                                std.sys.Stdio.eprintln("HTTP error: ${std.text.show(err)}")
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("fatal: ${std.text.show(err)}")
+                1u8
+            }
+        }
+        code
+    }
+}
