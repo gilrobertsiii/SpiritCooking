@@ -1,0 +1,487 @@
+/// HTTP routing, forms, and server-rendered HTML.
+namespace spiritcooking.app
+
+priv const USER_AGENT: str = "SpiritCooking/1.0 (self-hosted; contact@localhost)"
+
+priv fn esc(s: str) -> str {
+    html.escape_text(s)
+}
+
+priv fn nav(cur: str) -> str {
+    let links: [(str, str)] = [
+        ("/", "Home"),
+        ("/inventory", "Inventory"),
+        ("/calendar", "Calendar"),
+        ("/recipes", "Recipes"),
+        ("/list", "Shopping"),
+        ("/deal", "Deal check"),
+        ("/print/inventory", "Print inventory"),
+        ("/print/calendar-grid", "Print calendar"),
+    ]
+    var b: html.Buffer = html.Buffer.with_capacity(512)
+    b.push(r#"<nav class="nav">"#)
+    for link in links {
+        let cls: str = if link.0 == cur { r#" class="active""# } else { "" }
+        b.push(r#"<a href=""#)
+        b.push(link.0)
+        b.push(r#"""#)
+        b.push(cls)
+        b.push(r#">"#)
+        b.push(esc(link.1))
+        b.push(r#"</a>"#)
+    }
+    b.push(r#"</nav>"#)
+    b.finish()
+}
+
+priv fn layout(title: str, cur: str, body: str) -> str {
+    r#""# +
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">"# +
+        r#"<title>"# + esc(title) + r#"</title><link rel="stylesheet" href="/static/app.css"></head><body>"# +
+        r#"<header><h1>SpiritCooking</h1>"# + nav(cur) + r#"</header><main>"# +
+        body +
+        r#"</main></body></html>"#
+}
+
+priv const CSS: str = r"
+:root { --bg:#0f1419; --card:#1a222c; --text:#e7ecf3; --muted:#8b97a8; --accent:#3d9a62; --border:#2a3544; }
+*{box-sizing:border-box} body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--text);-webkit-text-size-adjust:100%}
+header{padding:12px 16px;border-bottom:1px solid var(--border)} h1{margin:0 0 8px;font-size:1.25rem}
+.nav{display:flex;flex-wrap:wrap;gap:8px} .nav a{color:var(--muted);text-decoration:none;padding:6px 10px;border-radius:8px}
+.nav a.active,.nav a:hover{background:var(--card);color:var(--text)}
+main{padding:16px;max-width:720px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;margin:8px 0 4px;color:var(--muted);font-size:14px}
+input,select,textarea{width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:#0c1016;color:var(--text);font:inherit}
+button,.btn{display:inline-block;padding:10px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+table{width:100%;border-collapse:collapse;font-size:14px} th,td{padding:8px;border-bottom:1px solid var(--border);text-align:left}
+.muted{color:var(--muted)} .err{color:#f5a8a8}
+@media print { header,.nav,button,.btn { display:none } main{max-width:none} }
+"
+
+priv fn page_home() -> str needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    let cash: i64 = spiritcooking.kernel.cash_grocery_remaining_cents()?
+    let proj: i64 = spiritcooking.kernel.projected_weekly_spend_cents()?
+    let pressure: bool = spiritcooking.kernel.leftovers_pressure()?
+    let today: str = sql"SELECT date('now')".scalar<str>()?
+    let (mf, mc, mp) = spiritcooking.kernel.dinner_macro_totals_for_day(today)?
+    let macro_box: str =
+        r#"<p class="muted">Tonight (if cooking): fat "# + mf.to_string() + r#"g · carb "# + mc.to_string() +
+        r#"g · protein "# + mp.to_string() + r#"g (scaled for attendance)</p>"#
+    let body: str =
+        r#"<div class="card"><p>Grocery envelope: <strong>$"# + format_cents(cash) +
+        r#"</strong></p><p class="muted">Projected weekly grocery spend (from last 28 days): $"# + format_cents(proj) +
+        r#"</p>"# +
+        (if pressure { r#"<p class="err">Leftover backstock is high — plan a Leftover Night before cooking something new.</p>"# } else { "" }) +
+        macro_box +
+        r#"<p><a class="btn" href="/inventory">Add inventory</a> <a class="btn" href="/deal">Check a deal</a></p></div>"#
+    layout("Home", "/", body)
+}
+
+priv fn format_cents(c: i64) -> str {
+    let whole: i64 = c / 100
+    let frac: i64 = c.abs() % 100
+    let f2: str = if frac < 10 { "0${frac}" } else { frac.to_string() }
+    "${whole}.${f2}"
+}
+
+priv fn page_inventory(msg: str) -> str needs { sql.Db } fails { sql.Error } {
+    let lots: Vec<spiritcooking.kernel.LotRow> = sql"SELECT l.id, l.product_id, l.location_id, l.qty_milli, l.unit_cost_cents, l.received_at, l.expires_at, l.frozen, l.store_name FROM lots l WHERE l.qty_milli > 0 ORDER BY l.expires_at IS NULL, l.expires_at ASC".query_as<spiritcooking.kernel.LotRow>()?
+    var rows: str = ""
+    for lot in lots {
+        let pname: str = sql"SELECT name FROM products WHERE id = ${lot.product_id}".scalar<str>()?
+        let lname: str = sql"SELECT label FROM locations WHERE id = ${lot.location_id}".scalar<str>()?
+        rows += r#"<tr><td>"# + esc(pname) + r#"</td><td>"# + esc(lname) + r#"</td><td>"# + qty_str(lot.qty_milli) +
+            r#"</td><td>$"# + format_cents(lot.unit_cost_cents * lot.qty_milli / 1000) + r#"</td><td>"# +
+            esc(lot.expires_at ?? "—") + r#"</td></tr>"#
+    }
+    let m: str = if msg.len() > 0 { r#"<p class="card">"# + esc(msg) + r#"</p>"# } else { "" }
+    let body: str = m +
+        r#"<p><a class="btn" href="/products/new">New product</a> <a class="btn" href="/products/lookup?upc=">UPC lookup</a></p>"# +
+        r#"<div class="card"><h2>Add stock</h2><form method="post" action="/inventory/purchase">"# +
+        product_select() +
+        r#"<label>Location</label><select name="location"><option>Fridge</option><option>Freezer</option><option>DeepFreeze</option><option>Pantry</option><option>StoragePantry</option></select>"# +
+        r#"<label>Quantity (units)</label><input name="qty" type="number" step="0.001" value="1">"# +
+        r#"<label>Total paid ($)</label><input name="cost" type="number" step="0.01" required>"# +
+        r#"<label>Best before (YYYY-MM-DD)</label><input name="expires" type="date">"# +
+        r#"<p><button type="submit">Record purchase</button></p></form></div>"# +
+        r#"<div class="card"><h2>On hand</h2><table><thead><tr><th>Product</th><th>Where</th><th>Qty</th><th>Value</th><th>Use by</th></tr></thead><tbody>"# +
+        rows + r#"</tbody></table></div>"#
+    layout("Inventory", "/inventory", body)
+}
+
+priv fn qty_str(milli: i64) -> str {
+    let whole: i64 = milli / 1000
+    let frac: i64 = milli % 1000
+    if frac == 0 { whole.to_string() } else { "${whole}.${frac}" }
+}
+
+priv fn product_select() -> str needs { sql.Db } fails { sql.Error } {
+    let prods: Vec<spiritcooking.kernel.ProductRow> = sql"SELECT id, name, upc, stock_unit, freeze_eligible, fat_per_100g, carb_per_100g, protein_per_100g FROM products ORDER BY name".query_as<spiritcooking.kernel.ProductRow>()?
+    var opts: str = r#"<label>Product</label><select name="product_id">"#
+    for p in prods {
+        opts += r#"<option value=""# + p.id.to_string() + r#"">"# + esc(p.name) + r#"</option>"#
+    }
+    opts + r#"</select>"#
+}
+
+priv fn handle_purchase(form: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, sql.NotFound } {
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let pid: i64 = parse_i64(http.Form.get_cloned(pairs, "product_id") ?? "0")
+    let loc: str = http.Form.get_cloned(pairs, "location") ?? "Fridge"
+    let qty_f: f64 = parse_f64(http.Form.get_cloned(pairs, "qty") ?? "1")
+    let cost_f: f64 = parse_f64(http.Form.get_cloned(pairs, "cost") ?? "0")
+    let exp: str = http.Form.get_cloned(pairs, "expires") ?? ""
+    let qty_m: i64 = (qty_f * 1000.0).to_i64()
+    let cost_c: i64 = (cost_f * 100.0).to_i64()
+    let exp_opt: Option<str> = if exp.len() > 0 { .Some(exp) } else { .None }
+    let _ = spiritcooking.kernel.purchase_lot(pid, loc, qty_m, cost_c, exp_opt, .Some("manual"))?
+    page_inventory("Purchase recorded.")
+}
+
+priv fn parse_i64(s: str) -> i64 { std.num.parse_i64(s) catch { .. => 0i64 } }
+priv fn parse_f64(s: str) -> f64 { std.num.parse_f64(s) catch { .. => 0.0 } }
+
+pub layer AppService(move origin: str): http.App needs { sql.Db, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.get("/", 0u32)?
+        b.get("/static/app.css", 1u32)?
+        b.get("/health", 2u32)?
+        b.get("/inventory", 3u32)?
+        b.post("/inventory/purchase", 4u32)?
+        b.get("/products/new", 5u32)?
+        b.post("/products/new", 6u32)?
+        b.get("/products/lookup", 7u32)?
+        b.get("/calendar", 8u32)?
+        b.post("/calendar", 9u32)?
+        b.post("/calendar/cook", 10u32)?
+        b.get("/recipes", 11u32)?
+        b.post("/recipes", 12u32)?
+        b.get("/list", 13u32)?
+        b.get("/list.txt", 14u32)?
+        b.get("/deal", 15u32)?
+        b.post("/deal", 16u32)?
+        b.get("/print/inventory", 17u32)?
+        b.get("/print/calendar-grid", 18u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let rid: u32 = req.route_id()
+        let resp: http.Response = try {
+            dispatch(rid, req)
+        } catch {
+            err => http.Response.text(500, move std.text.show(err)),
+        }
+        resp
+    }
+
+    fn dispatch(rid: u32, req: http.Request) -> http.Response
+        needs { sql.Db, std.sys.Clock, http.Client }
+        fails { http.ClientError, sql.Error, sql.NotFound }
+    {
+        match rid {
+            0u32 => http.Response.html(200, page_home()?),
+            1u32 => http.Response.text(200, move CSS).header("Content-Type", "text/css"),
+            2u32 => http.Response.text(200, move "ok"),
+            3u32 => http.Response.html(200, page_inventory("")?),
+            4u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_purchase(body)?)
+            },
+            5u32 => http.Response.html(200, page_new_product(None, "")),
+            6u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_new_product(body)?)
+            },
+            7u32 => http.Response.html(200, handle_upc_lookup(req.query())?),
+            8u32 => http.Response.html(200, page_calendar("")?),
+            9u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_calendar_post(body)?)
+            },
+            10u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_cook(body)?)
+            },
+            11u32 => http.Response.html(200, page_recipes("")?),
+            12u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_recipe_post(body)?)
+            },
+            13u32 => http.Response.html(200, page_list()?),
+            14u32 => http.Response.html(200, shopping_text()?),
+            15u32 => http.Response.html(200, page_deal(None)?),
+            16u32 => {
+                let body: str = std.bytes.to_str(req.body_bytes()) catch { .. => "" }
+                http.Response.html(200, handle_deal(body)?)
+            },
+            17u32 => http.Response.html(200, print_inventory()?),
+            18u32 => http.Response.html(200, print_calendar()?),
+            _ => http.Response.text(404, move "not found"),
+        }
+    }
+}
+
+priv fn page_new_product(draft: Option<spiritcooking.connectors.ProductDraft>, err: str) -> str {
+    let name: str = match draft { .Some(d) => d.name, .None => "" }
+    let fat: str = match draft { .Some(d) => d.fat_per_100g.to_string(), .None => "0" }
+    let carb: str = match draft { .Some(d) => d.carb_per_100g.to_string(), .None => "0" }
+    let protein: str = match draft { .Some(d) => d.protein_per_100g.to_string(), .None => "0" }
+    let body: str =
+        r#"<div class="card"><h2>New product</h2><p><a href="/products/lookup?upc=">Look up by UPC first</a></p>"# +
+        (if err.len() > 0 { r#"<p class="err">"# + esc(err) + r#"</p>"# } else { "" }) +
+        r#"<form method="post"><label>Name</label><input name="name" value=""# + esc(name) +
+        r#""><label>Fat g/100g</label><input name="fat" value=""# + fat +
+        r#""><label>Carb g/100g</label><input name="carb" value=""# + carb +
+        r#""><label>Protein g/100g</label><input name="protein" value=""# + protein +
+        r#""><label><input type="checkbox" name="freeze" value="1"> Freezable</label><p><button type="submit">Save</button></p></form></div>"#
+    layout("New product", "/inventory", body)
+}
+
+priv fn handle_new_product(form: str) -> str needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let name: str = http.Form.get_cloned(pairs, "name") ?? ""
+    if name.trim().len() == 0 {
+        return page_new_product(.None, "Name required")
+    }
+    let fat: f64 = parse_f64(http.Form.get_cloned(pairs, "fat") ?? "0")
+    let carb: f64 = parse_f64(http.Form.get_cloned(pairs, "carb") ?? "0")
+    let protein: f64 = parse_f64(http.Form.get_cloned(pairs, "protein") ?? "0")
+    let freeze: bool = http.Form.get_cloned(pairs, "freeze") is .Some
+    let _ = spiritcooking.kernel.create_product(name, .None, freeze, fat, carb, protein)?
+    page_inventory("Product created.")
+}
+
+priv fn handle_upc_lookup(query: str) -> str
+    needs { sql.Db, http.Client }
+    fails { http.ClientError, sql.Error }
+{
+    let upc: str = std.url.query_param(query, "upc") catch { .. => "" }
+    if upc.len() == 0 {
+        let body: str = r#"<div class="card"><form method="get" action="/products/lookup"><label>UPC</label><input name="upc"><button type="submit">Look up</button></form></div>"#
+        return layout("UPC", "/inventory", body)
+    }
+    let usda: str = spiritcooking.config.fdc_api_key()
+    let ork: str = spiritcooking.config.openrouter_api_key()
+    let draft: Option<spiritcooking.connectors.ProductDraft> = spiritcooking.connectors.resolve_upc(upc, usda, ork, USER_AGENT)?
+    match draft {
+        .Some(d) => page_new_product(.Some(d), ""),
+        .None => {
+            let text_draft: Option<spiritcooking.connectors.ProductDraft> = spiritcooking.connectors.openrouter_product_draft(upc, ork)?
+            match text_draft {
+                .Some(d2) => page_new_product(.Some(d2), "Confirm AI-suggested macros before saving."),
+                .None => page_new_product(.None, "No match — enter manually."),
+            }
+        },
+    }
+}
+
+priv fn page_calendar(msg: str) -> str needs { sql.Db } fails { sql.Error } {
+    let recipes: Vec<spiritcooking.kernel.RecipeRow> = sql"SELECT id, title, servings, steps, leftover_fraction_milli FROM recipes ORDER BY title".query_as<spiritcooking.kernel.RecipeRow>()?
+    let people: Vec<spiritcooking.kernel.PersonRow> = sql"SELECT id, name, persona, fat_g, carb_g, protein_g FROM people ORDER BY id".query_as<spiritcooking.kernel.PersonRow>()?
+    var rec_opts: str = ""
+    for r in recipes {
+        rec_opts += r#"<option value=""# + r.id.to_string() + r#"">"# + esc(r.title) + r#"</option>"#
+    }
+    var ppl: str = ""
+    for p in people {
+        ppl += r#"<label><input type="checkbox" name="att" value=""# + p.id.to_string() + r#""> "# + esc(p.name) + r#"</label>"#
+    }
+    let days: Vec<spiritcooking.kernel.DinnerDayRow> = sql"SELECT day, kind, recipe_id FROM dinner_days WHERE day >= date('now') AND day <= date('now', '+13 day') ORDER BY day".query_as<spiritcooking.kernel.DinnerDayRow>()?
+    var schedule: str = r#"<ul>"#
+    for d in days {
+        schedule += r#"<li>"# + esc(d.day) + r#": "# + esc(d.kind)
+        if d.recipe_id is .Some(r) {
+            schedule += r#" (recipe "# + r.to_string() + r#")"#
+        }
+        schedule += r#"</li>"#
+    }
+    schedule += r#"</ul>"#
+    let body: str =
+        (if msg.len() > 0 { r#"<p class="card">"# + esc(msg) + r#"</p>"# } else { "" }) +
+        r#"<div class="card"><h2>Plan dinner</h2><form method="post"><label>Date</label><input name="day" type="date" required>"# +
+        r#"<label>Type</label><select name="kind"><option value="Cooked">Cook at home</option><option value="LeftoverNight">Leftover night</option><option value="DinnerOut">Dinner out</option><option value="NoPlans">No plans</option></select>"# +
+        r#"<label>Recipe (if cooking)</label><select name="recipe_id"><option value="">—</option>"# + rec_opts + r#"</select>"# +
+        r#"<fieldset><legend>Who eats?</legend>"# + ppl + r#"</fieldset><button type="submit">Save day</button></form></div>"# +
+        r#"<div class="card"><h2>Upcoming</h2>"# + schedule + r#"</div>"# +
+        r#"<div class="card"><h2>Cook tonight</h2><form method="post" action="/calendar/cook"><label>Date</label><input name="day" type="date"><label>Recipe id</label><input name="recipe_id"><button type="submit">Mark cooked (consume stock)</button></form></div>"#
+    layout("Calendar", "/calendar", body)
+}
+
+priv fn parse_kind(s: str) -> spiritcooking.kernel.DinnerKind {
+    match s {
+        "DinnerOut" => .DinnerOut,
+        "LeftoverNight" => .LeftoverNight,
+        "NoPlans" => .NoPlans,
+        _ => .Cooked,
+    }
+}
+
+priv fn handle_calendar_post(form: str) -> str needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let day: str = http.Form.get_cloned(pairs, "day") ?? ""
+    let kind: spiritcooking.kernel.DinnerKind = parse_kind(http.Form.get_cloned(pairs, "kind") ?? "Cooked")
+    let rid_s: str = http.Form.get_cloned(pairs, "recipe_id") ?? ""
+    let rid: Option<i64> = if rid_s.len() > 0 { .Some(parse_i64(rid_s)) } else { .None }
+    let mut att: Vec<i64> = []
+    for pair in pairs {
+        if pair.0 == "att" {
+            att.push(parse_i64(pair.1))
+        }
+    }
+    spiritcooking.kernel.set_dinner(day, kind, rid, att)?
+    page_calendar("Saved.")
+}
+
+priv fn handle_cook(form: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, sql.NotFound } {
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let day: str = http.Form.get_cloned(pairs, "day") ?? ""
+    let rid: i64 = parse_i64(http.Form.get_cloned(pairs, "recipe_id") ?? "0")
+    let cost: i64 = spiritcooking.kernel.cook_recipe(day, rid)?
+    page_calendar("Cooked. Ingredient cost $${format_cents(cost)}.")
+}
+
+priv fn page_recipes(msg: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<spiritcooking.kernel.RecipeRow> = sql"SELECT id, title, servings, steps, leftover_fraction_milli FROM recipes".query_as<spiritcooking.kernel.RecipeRow>()?
+    var list: str = ""
+    for r in rows {
+        list += r#"<li>"# + esc(r.title) + r#" (id "# + r.id.to_string() + r#")</li>"#
+    }
+    let body: str =
+        (if msg.len() > 0 { r#"<p>"# + esc(msg) + r#"</p>"# } else { "" }) +
+        r#"<div class="card"><ul>"# + list + r#"</ul><h3>Add recipe</h3><form method="post">"# +
+        r#"<label>Title</label><input name="title" required><label>Servings</label><input name="servings" value="4">"# +
+        r#"<label>Steps</label><textarea name="steps"></textarea><label>Ingredient product id</label><input name="ing_pid">"# +
+        r#"<label>Qty (units)</label><input name="ing_qty" value="1"><button type="submit">Create</button></form></div>"#
+    layout("Recipes", "/recipes", body)
+}
+
+priv fn handle_recipe_post(form: str) -> str needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let title: str = http.Form.get_cloned(pairs, "title") ?? ""
+    let servings: i64 = parse_i64(http.Form.get_cloned(pairs, "servings") ?? "4")
+    let steps: str = http.Form.get_cloned(pairs, "steps") ?? ""
+    let pid: i64 = parse_i64(http.Form.get_cloned(pairs, "ing_pid") ?? "0")
+    let qty: i64 = (parse_f64(http.Form.get_cloned(pairs, "ing_qty") ?? "1") * 1000.0).to_i64()
+    let ings: [(i64, i64)] = if pid > 0 { [(pid, qty)] } else { [] }
+    let _ = spiritcooking.kernel.create_recipe(title, servings, steps, ings)?
+    page_recipes("Recipe saved.")
+}
+
+priv fn page_list() -> str needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<(str, i64)> = spiritcooking.kernel.shopping_list_lines()?
+    var items: str = ""
+    for line in lines {
+        items += r#"<li>"# + esc(line.0) + r#" — "# + qty_str(line.1) + r#"</li>"#
+    }
+    let text: str = shopping_plain()?
+    let body: str =
+        r#"<div class="card"><h2>This week (JIT)</h2><ul>"# + items +
+        r#"</ul><textarea readonly rows="8" style="width:100%">"# + esc(text) +
+        r#"</textarea><p class="muted">Copy into AnyList manually (sync is v2).</p></div>"#
+    layout("Shopping", "/list", body)
+}
+
+priv fn shopping_plain() -> str needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<(str, i64)> = spiritcooking.kernel.shopping_list_lines()?
+    var out: str = ""
+    for line in lines {
+        out += line.0 + " — " + qty_str(line.1) + "\n"
+    }
+    out
+}
+
+priv fn shopping_text() -> str needs { sql.Db } fails { sql.Error } {
+    let t: str = shopping_plain()?
+    r#"<pre>"# + esc(t) + r#"</pre>"#
+}
+
+priv struct DealView { result: spiritcooking.kernel.DealResult }
+
+priv fn page_deal(view: Option<DealView>) -> str needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    let body: str = r#"<div class="card"><h2>Deal check</h2><form method="post">"# +
+        r#"<label>Product</label>"# + product_select() +
+        r#"<label>UPC (for Kroger live lookup)</label><input name="upc">"# +
+        r#"<label>Kroger location id</label><input name="location" placeholder="01400943">"# +
+        r#"<label>Promo unit price ($) if not using Kroger</label><input name="promo" step="0.01">"# +
+        r#"<label>Buy quantity (units)</label><input name="buy_qty" value="1">"# +
+        r#"<button type="submit">Score</button></form>"# +
+        deal_result_html(view) + r#"</div>"#
+    layout("Deal", "/deal", body)
+}
+
+priv fn deal_result_html(view: Option<DealView>) -> str {
+    let .Some(v) = view else { return "" }
+    let tag: str = match v.result.recommendation {
+        .Buy0 => "Buy 0",
+        .BuyN => "Buy N",
+        .FreezeN => "Buy N and freeze",
+    }
+    r#"<p class="card"><strong>"# + esc(tag) + r#"</strong>: "# + esc(v.result.reason) + r#"</p>"#
+}
+
+priv fn handle_deal(form: str) -> str
+    needs { sql.Db, http.Client }
+    fails { http.ClientError, sql.Error, sql.NotFound }
+{
+    let pairs: Vec<(str, str)> = http.Form.parse(form)
+    let pid: i64 = parse_i64(http.Form.get_cloned(pairs, "product_id") ?? "0")
+    let upc: str = http.Form.get_cloned(pairs, "upc") ?? ""
+    let loc: str = http.Form.get_cloned(pairs, "location") ?? ""
+    let promo_f: f64 = parse_f64(http.Form.get_cloned(pairs, "promo") ?? "0")
+    let buy_qty_milli: i64 = (parse_f64(http.Form.get_cloned(pairs, "buy_qty") ?? "1") * 1000.0).to_i64()
+    let freeze: bool = sql"SELECT freeze_eligible FROM products WHERE id = $pid".scalar<i64>()? != 0
+    var promo_cents: i64 = (promo_f * 100.0).to_i64()
+    if upc.len() > 0 && loc.len() > 0 {
+        let token: str = spiritcooking.config.kroger_token()
+        match spiritcooking.connectors.kroger_live_price(upc, loc, token)? {
+            .Some(q) => promo_cents = q.promo_cents,
+            .None => {},
+        }
+    }
+    let avg: i64 = spiritcooking.kernel.product_avg_unit_cost_cents(pid)?
+    let on_hand: i64 = spiritcooking.kernel.product_on_hand_milli(pid)?
+    let need: i64 = 7000i64
+    let cash: i64 = spiritcooking.kernel.cash_grocery_remaining_cents()?
+    let input: spiritcooking.kernel.DealInput = spiritcooking.kernel.DealInput {
+        household_avg_unit_cost_cents: avg,
+        promo_unit_price_cents: promo_cents,
+        qty_on_hand_milli: on_hand,
+        needed_for_plan_milli: need,
+        freeze_eligible: freeze,
+        cash_remaining_cents: cash,
+        buy_qty_milli: buy_qty_milli,
+    }
+    let result: spiritcooking.kernel.DealResult = spiritcooking.kernel.score_deal(input)
+    let now: str = spiritcooking.kernel.now_iso()
+    let rec_s: str = match result.recommendation {
+        .Buy0 => "Buy0",
+        .BuyN => "BuyN",
+        .FreezeN => "FreezeN",
+    }
+  let qty_n: i64 = result.suggested_qty_milli / 1000
+    let _ = sql"INSERT INTO store_decisions(upc, price_cents, recommendation, qty, decided_at, store_name) VALUES($upc, $promo_cents, $rec_s, $qty_n, $now, 'kroger')".exec()?
+    page_deal(.Some(DealView { result }))
+}
+
+priv fn print_inventory() -> str needs { sql.Db } fails { sql.Error } {
+    let body: str = page_inventory("")?
+    layout("Print inventory", "/print/inventory", body)
+}
+
+priv fn print_calendar() -> str needs { sql.Db } fails { sql.Error } {
+    let days: Vec<spiritcooking.kernel.DinnerDayRow> = sql"SELECT day, kind, recipe_id FROM dinner_days WHERE day >= date('now', 'start of month') AND day < date('now', 'start of month', '+1 month') ORDER BY day".query_as<spiritcooking.kernel.DinnerDayRow>()?
+    var grid: str = r#"<table class="print-grid"><tr>"#
+    var i: i64 = 0
+    for d in days {
+        grid += r#"<td><strong>"# + esc(d.day) + r#"</strong><br>"# + esc(d.kind) + r#"</td>"#
+        i += 1
+        if i % 7 == 0 {
+            grid += r#"</tr><tr>"#
+        }
+    }
+    grid += r#"</tr></table>"#
+    let body: str = r#"<h2>Dinner calendar</h2>"# + grid
+    layout("Print calendar", "/print/calendar-grid", body)
+}

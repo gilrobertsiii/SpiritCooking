@@ -1,0 +1,12 @@
+/// SpiritCooking v1 — home food inventory, dinner calendar, grocery envelope (Blood).
+Package {
+    name: "spiritcooking"
+    src: "."
+    entry: "spiritcooking.main"
+    deps: [
+        Dep { name: "sql", caps: [.Clock] }
+        Dep { name: "sql.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "html", caps: [] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

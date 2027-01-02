@@ -1,0 +1,187 @@
+/// SQLite schema and seed data for SpiritCooking v1.
+namespace spiritcooking.db
+
+pub const SCHEMA_SQL: str = r"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS household (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS people (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  household_id INTEGER NOT NULL REFERENCES household(id),
+  name TEXT NOT NULL,
+  persona TEXT NOT NULL,
+  fat_g INTEGER NOT NULL DEFAULT 65,
+  carb_g INTEGER NOT NULL DEFAULT 275,
+  protein_g INTEGER NOT NULL DEFAULT 50
+);
+
+CREATE TABLE IF NOT EXISTS locations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  is_freezer INTEGER NOT NULL DEFAULT 0,
+  account_code TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS products (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  upc TEXT,
+  stock_unit TEXT NOT NULL DEFAULT 'each',
+  freeze_eligible INTEGER NOT NULL DEFAULT 0,
+  fat_per_100g REAL NOT NULL DEFAULT 0,
+  carb_per_100g REAL NOT NULL DEFAULT 0,
+  protein_per_100g REAL NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_products_upc ON products(upc) WHERE upc IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS lots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  qty_milli INTEGER NOT NULL,
+  unit_cost_cents INTEGER NOT NULL,
+  received_at TEXT NOT NULL,
+  expires_at TEXT,
+  frozen INTEGER NOT NULL DEFAULT 0,
+  store_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS journal_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  memo TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journal_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry_id INTEGER NOT NULL REFERENCES journal_entries(id),
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  debit_cents INTEGER NOT NULL DEFAULT 0,
+  credit_cents INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS recipes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  servings INTEGER NOT NULL DEFAULT 4,
+  steps TEXT NOT NULL DEFAULT '',
+  leftover_fraction_milli INTEGER NOT NULL DEFAULT 150
+);
+
+CREATE TABLE IF NOT EXISTS recipe_ingredients (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  qty_milli INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dinner_days (
+  day TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  recipe_id INTEGER REFERENCES recipes(id)
+);
+
+CREATE TABLE IF NOT EXISTS dinner_attendance (
+  day TEXT NOT NULL REFERENCES dinner_days(day) ON DELETE CASCADE,
+  person_id INTEGER NOT NULL REFERENCES people(id),
+  PRIMARY KEY (day, person_id)
+);
+
+CREATE TABLE IF NOT EXISTS shopping_checked (
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  checked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS store_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  upc TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  recommendation TEXT NOT NULL,
+  qty INTEGER NOT NULL DEFAULT 0,
+  decided_at TEXT NOT NULL,
+  store_name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_product_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  fat_per_100g REAL NOT NULL,
+  carb_per_100g REAL NOT NULL,
+  protein_per_100g REAL NOT NULL,
+  freeze_eligible INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL
+);
+"
+
+pub fn migrate() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+}
+
+pub fn seed_if_empty() -> () needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql"SELECT count(*) FROM household".scalar<i64>()?
+    if n > 0 {
+        return
+    }
+    let _ = sql"INSERT INTO household(id, name) VALUES(1, 'Home')".exec()?
+
+    let personas: [(str, str)] = [
+        ("Alex", "Adult"),
+        ("Jordan", "Adult"),
+        ("Sam", "Child"),
+    ]
+    for row in personas {
+        let _ = sql"INSERT INTO people(household_id, name, persona) VALUES(1, ${row.0}, ${row.1})".exec()?
+    }
+
+    let locs: [(str, str, i64, str)] = [
+        ("Fridge", "Fridge", 0, "Inv:Fridge"),
+        ("Freezer", "Freezer", 1, "Inv:Freezer"),
+        ("DeepFreeze", "Deep freezer", 1, "Inv:DeepFreeze"),
+        ("Pantry", "Pantry", 0, "Inv:Pantry"),
+        ("StoragePantry", "Storage pantry", 0, "Inv:StoragePantry"),
+        ("InUse", "In use", 0, "Inv:InUse"),
+    ]
+    for loc in locs {
+        let _ = sql"INSERT INTO locations(code, label, is_freezer, account_code) VALUES(${loc.0}, ${loc.1}, ${loc.2}, ${loc.3})".exec()?
+    }
+
+    let accts: [(str, str)] = [
+        ("Cash:Grocery", "Grocery cash envelope"),
+        ("COGS", "Cost of groceries consumed"),
+        ("Waste", "Spoiled or discarded food"),
+        ("Equity", "Opening balances"),
+        ("Inv:Fridge", "Inventory — fridge"),
+        ("Inv:Freezer", "Inventory — freezer"),
+        ("Inv:DeepFreeze", "Inventory — deep freezer"),
+        ("Inv:Pantry", "Inventory — pantry"),
+        ("Inv:StoragePantry", "Inventory — storage pantry"),
+        ("Inv:InUse", "Inventory — in use / leftovers"),
+    ]
+    for a in accts {
+        let _ = sql"INSERT INTO accounts(code, label) VALUES(${a.0}, ${a.1})".exec()?
+    }
+
+    // Seed grocery envelope with $400.00
+    let now: str = spiritcooking.kernel.now_iso()
+    let entry_id: i64 = spiritcooking.kernel.journal_post(
+        now,
+        "Opening grocery envelope",
+        [
+            ("Cash:Grocery", 40000i64, 0i64),
+            ("Equity", 0i64, 40000i64),
+        ],
+    )?
+    let _ = entry_id
+}

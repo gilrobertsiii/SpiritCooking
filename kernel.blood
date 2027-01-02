@@ -1,0 +1,482 @@
+/// Domain kernel: ledger, lots, meals, recipes, cook, shopping, deals, macros.
+namespace spiritcooking.kernel
+
+@derive(Copy, Eq, Show)
+pub enum DinnerKind { NoPlans, DinnerOut, LeftoverNight, Cooked }
+
+@derive(Copy, Eq, Show)
+pub enum DealRecommendation { Buy0, BuyN, FreezeN }
+
+@derive(sql.Row)
+pub struct PersonRow {
+    pub id: i64,
+    pub name: str,
+    pub persona: str,
+    pub fat_g: i64,
+    pub carb_g: i64,
+    pub protein_g: i64,
+}
+
+@derive(sql.Row)
+pub struct LocationRow {
+    pub id: i64,
+    pub code: str,
+    pub label: str,
+    pub is_freezer: i64,
+    pub account_code: str,
+}
+
+@derive(sql.Row)
+pub struct ProductRow {
+    pub id: i64,
+    pub name: str,
+    pub upc: Option<str>,
+    pub stock_unit: str,
+    pub freeze_eligible: i64,
+    pub fat_per_100g: f64,
+    pub carb_per_100g: f64,
+    pub protein_per_100g: f64,
+}
+
+@derive(sql.Row)
+pub struct LotRow {
+    pub id: i64,
+    pub product_id: i64,
+    pub location_id: i64,
+    pub qty_milli: i64,
+    pub unit_cost_cents: i64,
+    pub received_at: str,
+    pub expires_at: Option<str>,
+    pub frozen: i64,
+    pub store_name: Option<str>,
+}
+
+@derive(sql.Row)
+pub struct RecipeRow {
+    pub id: i64,
+    pub title: str,
+    pub servings: i64,
+    pub steps: str,
+    pub leftover_fraction_milli: i64,
+}
+
+@derive(sql.Row)
+pub struct IngredientRow {
+    pub product_id: i64,
+    pub name: str,
+    pub qty_milli: i64,
+}
+
+@derive(sql.Row)
+struct IdRow { id: i64 }
+
+@derive(sql.Row)
+struct SumsRow { d: i64, c: i64 }
+
+@derive(sql.Row)
+struct WeightRow { q: i64, v: i64 }
+
+@derive(sql.Row)
+pub struct DinnerDayRow { day: str, kind: str, recipe_id: Option<i64> }
+
+@derive(sql.Row)
+struct MacroRow { f: f64, c: f64, p: f64 }
+
+@derive(sql.Row)
+struct ShopNeed { name: str, pid: i64, need_milli: i64 }
+
+@derive(sql.Row)
+struct SpendRow { s: i64 }
+
+pub struct DealInput {
+    pub household_avg_unit_cost_cents: i64,
+    pub promo_unit_price_cents: i64,
+    pub qty_on_hand_milli: i64,
+    pub needed_for_plan_milli: i64,
+    pub freeze_eligible: bool,
+    pub cash_remaining_cents: i64,
+    pub buy_qty_milli: i64,
+}
+
+pub struct DealResult {
+    pub recommendation: DealRecommendation,
+    pub suggested_qty_milli: i64,
+    pub reason: str,
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let ts: std.time.Instant = std.sys.Clock.now()
+    std.time.format_rfc3339(ts)
+}
+
+fn account_id(code: str) -> i64 needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    sql"SELECT id FROM accounts WHERE code = $code".query_one<IdRow>()?.id
+}
+
+pub fn journal_balanced(entry_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row: SumsRow = sql"SELECT coalesce(sum(debit_cents),0) AS d, coalesce(sum(credit_cents),0) AS c FROM journal_lines WHERE entry_id = $entry_id".query_one<SumsRow>()?
+    row.d == row.c
+}
+
+pub fn journal_post(created_at: str, memo: str, lines: [(str, i64, i64)]) -> i64
+    needs { sql.Db }
+    fails { sql.Error, sql.NotFound }
+{
+    let entry_id: i64 = sql"INSERT INTO journal_entries(created_at, memo) VALUES($created_at, $memo) RETURNING id".returning_one<IdRow>()?.id
+    var debit_sum: i64 = 0
+    var credit_sum: i64 = 0
+    for line in lines {
+        let code: str = line.0
+        let dr: i64 = line.1
+        let cr: i64 = line.2
+        debit_sum += dr
+        credit_sum += cr
+        let aid: i64 = account_id(code)?
+        let _ = sql"INSERT INTO journal_lines(entry_id, account_id, debit_cents, credit_cents) VALUES($entry_id, $aid, $dr, $cr)".exec()?
+    }
+    if debit_sum != credit_sum {
+        std.panic("unbalanced journal entry")
+    }
+    entry_id
+}
+
+pub fn cash_grocery_remaining_cents() -> i64 needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    let aid: i64 = account_id("Cash:Grocery")?
+    let b: SumsRow = sql"SELECT coalesce(sum(debit_cents),0) AS d, coalesce(sum(credit_cents),0) AS c FROM journal_lines WHERE account_id = $aid".query_one<SumsRow>()?
+    b.d - b.c
+}
+
+pub fn purchase_lot(
+    product_id: i64,
+    location_code: str,
+    qty_milli: i64,
+    total_cost_cents: i64,
+    expires_at: Option<str>,
+    store_name: Option<str>,
+) -> i64
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, sql.NotFound }
+{
+    if qty_milli <= 0 {
+        std.panic("qty must be positive")
+    }
+    let loc: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE code = $location_code".query_one<LocationRow>()?
+    let unit_cost: i64 = (total_cost_cents * 1000) / qty_milli
+    let now: str = now_iso()
+    let lot_id: i64 = sql"INSERT INTO lots(product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name) VALUES($product_id, ${loc.id}, $qty_milli, $unit_cost, $now, $expires_at, 0, $store_name) RETURNING id".returning_one<IdRow>()?.id
+    let _ = journal_post(
+        now,
+        "Purchase",
+        [
+            (loc.account_code, total_cost_cents, 0i64),
+            ("Cash:Grocery", 0i64, total_cost_cents),
+        ],
+    )?
+    lot_id
+}
+
+pub fn transfer_lot(lot_id: i64, to_location_code: str, qty_milli: i64) -> ()
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, sql.NotFound }
+{
+    let lot: LotRow = sql"SELECT id, product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name FROM lots WHERE id = $lot_id".query_one<LotRow>()?
+    if qty_milli <= 0 || qty_milli > lot.qty_milli {
+        std.panic("invalid transfer qty")
+    }
+    let from_loc: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE id = ${lot.location_id}".query_one<LocationRow>()?
+    let to_loc: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE code = $to_location_code".query_one<LocationRow>()?
+    let value_cents: i64 = (qty_milli * lot.unit_cost_cents) / 1000
+    let now: str = now_iso()
+    let frozen: i64 = if to_loc.is_freezer != 0 { 1i64 } else { lot.frozen }
+    if qty_milli == lot.qty_milli {
+        let _ = sql"UPDATE lots SET location_id = ${to_loc.id}, frozen = $frozen WHERE id = $lot_id".exec()?
+    } else {
+        let _ = sql"UPDATE lots SET qty_milli = ${lot.qty_milli - qty_milli} WHERE id = $lot_id".exec()?
+        let _ = sql"INSERT INTO lots(product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name) VALUES(${lot.product_id}, ${to_loc.id}, $qty_milli, ${lot.unit_cost_cents}, $now, ${lot.expires_at}, $frozen, ${lot.store_name})".exec()?
+    }
+    if value_cents > 0 {
+        let _ = journal_post(
+            now,
+            "Transfer",
+            [
+                (to_loc.account_code, value_cents, 0i64),
+                (from_loc.account_code, 0i64, value_cents),
+            ],
+        )?
+    }
+}
+
+pub fn waste_lot(lot_id: i64, qty_milli: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, sql.NotFound } {
+    let lot: LotRow = sql"SELECT id, product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name FROM lots WHERE id = $lot_id".query_one<LotRow>()?
+    if qty_milli <= 0 || qty_milli > lot.qty_milli {
+        std.panic("invalid waste qty")
+    }
+    let loc: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE id = ${lot.location_id}".query_one<LocationRow>()?
+    let value_cents: i64 = (qty_milli * lot.unit_cost_cents) / 1000
+    let now: str = now_iso()
+    if qty_milli == lot.qty_milli {
+        let _ = sql"DELETE FROM lots WHERE id = $lot_id".exec()?
+    } else {
+        let _ = sql"UPDATE lots SET qty_milli = ${lot.qty_milli - qty_milli} WHERE id = $lot_id".exec()?
+    }
+    if value_cents > 0 {
+        let _ = journal_post(
+            now,
+            "Waste",
+            [
+                ("Waste", value_cents, 0i64),
+                (loc.account_code, 0i64, value_cents),
+            ],
+        )?
+    }
+}
+
+pub fn fifo_consume(product_id: i64, qty_milli: i64) -> i64
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, sql.NotFound }
+{
+    if qty_milli <= 0 {
+        return 0i64
+    }
+    var remaining: i64 = qty_milli
+    var total_cost: i64 = 0
+    let now: str = now_iso()
+    while remaining > 0 {
+        let lot: Option<LotRow> = sql"SELECT id, product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name FROM lots WHERE product_id = $product_id AND qty_milli > 0 ORDER BY expires_at IS NULL, expires_at ASC, received_at ASC, id ASC LIMIT 1".query_opt<LotRow>()?
+        let .Some(l) = lot else { break }
+        let take: i64 = if remaining < l.qty_milli { remaining } else { l.qty_milli }
+        let loc: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE id = ${l.location_id}".query_one<LocationRow>()?
+        let cost: i64 = (take * l.unit_cost_cents) / 1000
+        total_cost += cost
+        if take == l.qty_milli {
+            let _ = sql"DELETE FROM lots WHERE id = ${l.id}".exec()?
+        } else {
+            let _ = sql"UPDATE lots SET qty_milli = ${l.qty_milli - take} WHERE id = ${l.id}".exec()?
+        }
+        if cost > 0 {
+            let _ = journal_post(
+                now,
+                "Cook consume",
+                [
+                    ("COGS", cost, 0i64),
+                    (loc.account_code, 0i64, cost),
+                ],
+            )?
+        }
+        remaining -= take
+    }
+    if remaining > 0 {
+        std.panic("insufficient stock")
+    }
+    total_cost
+}
+
+pub fn product_on_hand_milli(product_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(sum(qty_milli),0) FROM lots WHERE product_id = $product_id".scalar<i64>()?
+}
+
+pub fn product_avg_unit_cost_cents(product_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let w: WeightRow = sql"SELECT coalesce(sum(qty_milli),0) AS q, coalesce(sum((qty_milli * unit_cost_cents) / 1000),0) AS v FROM lots WHERE product_id = $product_id".query_one<WeightRow>()?
+    if w.q <= 0 {
+        return 0i64
+    }
+    (w.v * 1000) / w.q
+}
+
+pub fn leftover_container_count() -> i64 needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    let in_use: i64 = sql"SELECT id FROM locations WHERE code = 'InUse'".scalar<i64>()?
+    sql"SELECT count(*) FROM lots WHERE location_id = $in_use AND qty_milli > 0".scalar<i64>()?
+}
+
+pub fn leftovers_pressure() -> bool needs { sql.Db } fails { sql.Error, sql.NotFound } {
+    leftover_container_count() >= 5
+}
+
+pub fn set_dinner(day: str, kind: DinnerKind, recipe_id: Option<i64>, attendees: Vec<i64>) -> ()
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let kind_str: str = match kind {
+        .NoPlans => "NoPlans",
+        .DinnerOut => "DinnerOut",
+        .LeftoverNight => "LeftoverNight",
+        .Cooked => "Cooked",
+    }
+    let _ = sql"INSERT INTO dinner_days(day, kind, recipe_id) VALUES($day, $kind_str, $recipe_id) ON CONFLICT(day) DO UPDATE SET kind = $kind_str, recipe_id = $recipe_id".exec()?
+    let _ = sql"DELETE FROM dinner_attendance WHERE day = $day".exec()?
+    for pid in attendees {
+        let _ = sql"INSERT INTO dinner_attendance(day, person_id) VALUES($day, $pid)".exec()?
+    }
+}
+
+pub fn cook_recipe(day: str, recipe_id: i64) -> i64
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, sql.NotFound }
+{
+    let d: DinnerDayRow = sql"SELECT day, kind, recipe_id FROM dinner_days WHERE day = $day".query_one<DinnerDayRow>()?
+    if d.kind != "Cooked" {
+        std.panic("not a cooked day")
+    }
+  let rid_ok: bool = match d.recipe_id {
+        .Some(rid) => rid == recipe_id,
+        .None => false,
+    }
+    if !rid_ok {
+        std.panic("recipe mismatch")
+    }
+    if leftovers_pressure()? {
+        std.panic("leftover night required")
+    }
+    let recipe: RecipeRow = sql"SELECT id, title, servings, steps, leftover_fraction_milli FROM recipes WHERE id = $recipe_id".query_one<RecipeRow>()?
+    let ings: Vec<IngredientRow> = sql"SELECT ri.product_id AS product_id, p.name AS name, ri.qty_milli AS qty_milli FROM recipe_ingredients ri JOIN products p ON p.id = ri.product_id WHERE ri.recipe_id = $recipe_id".query_as<IngredientRow>()?
+    var ingredient_cost: i64 = 0
+    for ing in ings {
+        ingredient_cost += fifo_consume(ing.product_id, ing.qty_milli)?
+    }
+    let leftover_cents: i64 = (ingredient_cost * recipe.leftover_fraction_milli) / 1000
+    if leftover_cents > 0 && ings.len() > 0 {
+        let in_use: LocationRow = sql"SELECT id, code, label, is_freezer, account_code FROM locations WHERE code = 'InUse'".query_one<LocationRow>()?
+        let now: str = now_iso()
+        let first: IngredientRow = ings[0]
+        let _ = sql"INSERT INTO lots(product_id, location_id, qty_milli, unit_cost_cents, received_at, expires_at, frozen, store_name) VALUES(${first.product_id}, ${in_use.id}, 1000, $leftover_cents, $now, $now, 0, .None)".exec()?
+        let _ = journal_post(
+            now,
+            "Leftovers",
+            [
+                (in_use.account_code, leftover_cents, 0i64),
+                ("COGS", 0i64, leftover_cents),
+            ],
+        )?
+    }
+    ingredient_cost
+}
+
+pub fn score_deal(input: DealInput) -> DealResult {
+    if input.promo_unit_price_cents <= 0 {
+        return DealResult { recommendation: .Buy0, suggested_qty_milli: 0, reason: "No valid promo price" }
+    }
+    let avg: i64 = input.household_avg_unit_cost_cents
+    if avg > 0 && input.promo_unit_price_cents >= avg {
+        return DealResult { recommendation: .Buy0, suggested_qty_milli: 0, reason: "Promo is not below your average unit cost" }
+    }
+    let cover: i64 = input.qty_on_hand_milli + input.buy_qty_milli
+    if cover <= input.needed_for_plan_milli {
+        return DealResult { recommendation: .Buy0, suggested_qty_milli: 0, reason: "Does not cover meal plan window" }
+    }
+    let total_cost: i64 = (input.buy_qty_milli * input.promo_unit_price_cents) / 1000
+    if total_cost > input.cash_remaining_cents {
+        return DealResult { recommendation: .Buy0, suggested_qty_milli: 0, reason: "Exceeds grocery envelope" }
+    }
+    if input.freeze_eligible && input.buy_qty_milli > input.needed_for_plan_milli {
+        return DealResult {
+            recommendation: .FreezeN,
+            suggested_qty_milli: input.buy_qty_milli,
+            reason: "Below average and freezable — stock up and freeze",
+        }
+    }
+    DealResult {
+        recommendation: .BuyN,
+        suggested_qty_milli: input.buy_qty_milli,
+        reason: "Good deal for near-term plan",
+    }
+}
+
+pub fn shopping_list_lines() -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let needs: Vec<ShopNeed> = sql"SELECT p.name AS name, p.id AS pid, sum(ri.qty_milli) AS need_milli FROM dinner_days d JOIN recipe_ingredients ri ON ri.recipe_id = d.recipe_id JOIN products p ON p.id = ri.product_id WHERE d.kind = 'Cooked' AND d.day >= date('now') AND d.day <= date('now', '+7 day') GROUP BY p.id, p.name".query_as<ShopNeed>()?
+    var out: Vec<(str, i64)> = []
+    for n in needs {
+        let on_hand: i64 = product_on_hand_milli(n.pid)?
+        let short: i64 = n.need_milli - on_hand
+        if short > 0 {
+            out.push((n.name, short))
+        }
+    }
+    out
+}
+
+pub fn dinner_macro_totals_for_day(day: str) -> (f64, f64, f64) needs { sql.Db } fails { sql.Error } {
+    let d: Option<DinnerDayRow> = sql"SELECT day, kind, recipe_id FROM dinner_days WHERE day = $day".query_opt<DinnerDayRow>()?
+    let .Some(dd) = d else { return (0.0, 0.0, 0.0) }
+    if dd.kind != "Cooked" {
+        return (0.0, 0.0, 0.0)
+    }
+    let .Some(rid) = dd.recipe_id else { return (0.0, 0.0, 0.0) }
+    let eaters: i64 = sql"SELECT count(*) FROM dinner_attendance WHERE day = $day".scalar<i64>()?
+    if eaters <= 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let m: MacroRow = sql"SELECT sum(ri.qty_milli * p.fat_per_100g / 1000.0) AS f, sum(ri.qty_milli * p.carb_per_100g / 1000.0) AS c, sum(ri.qty_milli * p.protein_per_100g / 1000.0) AS p FROM recipe_ingredients ri JOIN products p ON p.id = ri.product_id WHERE ri.recipe_id = $rid".query_one<MacroRow>()?
+    let scale: f64 = eaters as f64 / 4.0
+    (m.f * scale, m.c * scale, m.p * scale)
+}
+
+pub fn projected_weekly_spend_cents() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row: SpendRow = sql"SELECT coalesce(sum(jl.credit_cents),0) AS s FROM journal_lines jl JOIN accounts a ON a.id = jl.account_id WHERE a.code = 'Cash:Grocery' AND jl.entry_id IN (SELECT id FROM journal_entries WHERE created_at >= datetime('now', '-28 day'))".query_one<SpendRow>()?
+    row.s / 4
+}
+
+pub fn create_product(name: str, upc: Option<str>, freeze: bool, fat: f64, carb: f64, protein: f64) -> i64
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let fe: i64 = if freeze { 1i64 } else { 0i64 }
+    sql"INSERT INTO products(name, upc, freeze_eligible, fat_per_100g, carb_per_100g, protein_per_100g) VALUES($name, $upc, $fe, $fat, $carb, $protein) RETURNING id".returning_one<IdRow>()?.id
+}
+
+pub fn create_recipe(title: str, servings: i64, steps: str, ingredients: [(i64, i64)]) -> i64
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let rid: i64 = sql"INSERT INTO recipes(title, servings, steps) VALUES($title, $servings, $steps) RETURNING id".returning_one<IdRow>()?.id
+    for ing in ingredients {
+        let _ = sql"INSERT INTO recipe_ingredients(recipe_id, product_id, qty_milli) VALUES($rid, ${ing.0}, ${ing.1})".exec()?
+    }
+    rid
+}
+
+test "journal entry is balanced" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        spiritcooking.db.migrate()?
+        spiritcooking.db.seed_if_empty()?
+        let id: i64 = journal_post("2026-01-01T00:00:00Z", "test", [("Cash:Grocery", 100i64, 0i64), ("Equity", 0i64, 100i64)])?
+        assert journal_balanced(id)
+    }
+}
+
+test "fifo consume oldest expiry first" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        spiritcooking.db.migrate()?
+        spiritcooking.db.seed_if_empty()?
+        let pid: i64 = create_product("Milk", .None, false, 0.0, 0.0, 0.0)?
+        let _ = purchase_lot(pid, "Fridge", 1000, 200, .Some("2026-02-01"), .None)?
+        let _ = purchase_lot(pid, "Fridge", 1000, 100, .Some("2026-01-01"), .None)?
+        let cost: i64 = fifo_consume(pid, 1000)?
+        assert cost == 100
+    }
+}
+
+test "deal below average suggests buy" {
+    let r: DealResult = score_deal(DealInput {
+        household_avg_unit_cost_cents: 500,
+        promo_unit_price_cents: 300,
+        qty_on_hand_milli: 0,
+        needed_for_plan_milli: 2000,
+        freeze_eligible: false,
+        cash_remaining_cents: 10000,
+        buy_qty_milli: 3000,
+    })
+    assert r.recommendation is .BuyN
+}
+
+test "deal above average is buy0" {
+    let r: DealResult = score_deal(DealInput {
+        household_avg_unit_cost_cents: 400,
+        promo_unit_price_cents: 450,
+        qty_on_hand_milli: 0,
+        needed_for_plan_milli: 1000,
+        freeze_eligible: true,
+        cash_remaining_cents: 10000,
+        buy_qty_milli: 2000,
+    })
+    assert r.recommendation is .Buy0
+}

@@ -1,0 +1,215 @@
+/// External data: Open Food Facts, USDA FDC, Kroger, OpenRouter (AI fallback).
+namespace spiritcooking.connectors
+
+@derive(std.Json)
+struct OffNutriments {
+    fat_100g: Option<f64>,
+    carbohydrates_100g: Option<f64>,
+    proteins_100g: Option<f64>,
+}
+
+@derive(std.Json)
+struct OffProduct {
+    product_name: Option<str>,
+    nutriments: Option<OffNutriments>,
+}
+
+@derive(std.Json)
+struct OffResponse {
+    status: i64,
+    product: Option<OffProduct>,
+}
+
+@derive(std.Json)
+struct ProductDraft {
+    pub name: str,
+    pub fat_per_100g: f64,
+    pub carb_per_100g: f64,
+    pub protein_per_100g: f64,
+    pub freeze_eligible: bool,
+    pub source: str,
+}
+
+pub fn lookup_open_food_facts(upc: str, user_agent: str) -> Option<ProductDraft>
+    needs { http.Client }
+    fails { http.ClientError }
+{
+    let url: str = "https://world.openfoodfacts.org/api/v2/product/$upc.json?fields=product_name,nutriments"
+    let req: http.ClientRequest = http.ClientRequest.get(url).header("User-Agent", user_agent)
+    let body: OffResponse = http.Client.execute(req)?.filter_status_ok()?.json<OffResponse>()?
+    if body.status != 1 {
+        return .None
+    }
+    let .Some(prod) = body.product else { return .None }
+    let name: str = match prod.product_name {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let fat: f64 = prod.nutriments?.fat_100g ?? 0.0
+    let carb: f64 = prod.nutriments?.carbohydrates_100g ?? 0.0
+    let protein: f64 = prod.nutriments?.proteins_100g ?? 0.0
+    .Some(ProductDraft {
+        name,
+        fat_per_100g: fat,
+        carb_per_100g: carb,
+        protein_per_100g: protein,
+        freeze_eligible: false,
+        source: "open_food_facts",
+    })
+}
+
+@derive(std.Json)
+struct FdcFood {
+    description: Option<str>,
+    gtinUpc: Option<str>,
+}
+
+@derive(std.Json)
+struct FdcSearch {
+    foods: Option<Vec<FdcFood>>,
+}
+
+pub fn lookup_usda_fdc(upc: str, api_key: str) -> Option<ProductDraft>
+    needs { http.Client }
+    fails { http.ClientError }
+{
+    if api_key.len() == 0 {
+        return .None
+    }
+    let url: str = "https://api.nal.usda.gov/fdc/v1/foods/search?query=$upc&dataType=Branded&pageSize=5&api_key=$api_key"
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+    let res: FdcSearch = http.Client.execute(req)?.filter_status_ok()?.json<FdcSearch>()?
+    let foods: Vec<FdcFood> = res.foods ?? []
+    for food in foods {
+        let gtin: str = food.gtinUpc ?? ""
+        if gtin.lstrip("0") == upc.lstrip("0") {
+            let name: str = food.description ?? upc
+            return .Some(ProductDraft {
+                name,
+                fat_per_100g: 0.0,
+                carb_per_100g: 0.0,
+                protein_per_100g: 0.0,
+                freeze_eligible: false,
+                source: "usda_fdc",
+            })
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct KrogerPrice { regular: f64, promo: f64 }
+
+@derive(std.Json)
+struct KrogerItem { price: Option<KrogerPrice> }
+
+@derive(std.Json)
+struct KrogerProduct { productId: str, description: Option<str>, items: Option<Vec<KrogerItem>> }
+
+@derive(std.Json)
+struct KrogerResponse { data: Option<Vec<KrogerProduct>> }
+
+pub struct KrogerQuote {
+    pub description: str,
+    pub regular_cents: i64,
+    pub promo_cents: i64,
+}
+
+pub fn kroger_live_price(upc: str, location_id: str, token: str) -> Option<KrogerQuote>
+    needs { http.Client }
+    fails { http.ClientError }
+{
+    if token.len() == 0 {
+        return .None
+    }
+    let url: str = "https://api.kroger.com/v1/products?filter.productId=$upc&filter.locationId=$location_id"
+    let req: http.ClientRequest = http.ClientRequest.get(url).header("Authorization", "Bearer $token")
+    let res: KrogerResponse = http.Client.execute(req)?.filter_status_ok()?.json<KrogerResponse>()?
+    let data: Vec<KrogerProduct> = res.data ?? []
+    if data.len() == 0 {
+        return .None
+    }
+    let p: KrogerProduct = data[0]
+    let desc: str = p.description ?? upc
+    let items: Vec<KrogerItem> = p.items ?? []
+    if items.len() == 0 {
+        return .None
+    }
+    let price: KrogerPrice = items[0].price ?? KrogerPrice { regular: 0.0, promo: 0.0 }
+    let promo_c: i64 = if price.promo > 0.0 { (price.promo * 100.0).to_i64() } else { (price.regular * 100.0).to_i64() }
+    let reg_c: i64 = (price.regular * 100.0).to_i64()
+    .Some(KrogerQuote { description: desc, regular_cents: reg_c, promo_cents: promo_c })
+}
+
+@derive(std.Json)
+struct OrMessage { role: str, content: str }
+
+@derive(std.Json)
+struct OrChoice { message: OrMessage }
+
+@derive(std.Json)
+struct OrBody { choices: Vec<OrChoice> }
+
+@derive(std.Json)
+struct OrRequest {
+    model: str,
+    messages: Vec<OrMessage>,
+    response_format: OrResponseFormat,
+}
+
+@derive(std.Json)
+struct OrResponseFormat { type: str }
+
+pub fn openrouter_product_draft(description: str, api_key: str) -> Option<ProductDraft>
+    needs { http.Client }
+    fails { http.ClientError }
+{
+    if api_key.len() == 0 || description.len() == 0 {
+        return .None
+    }
+    let prompt: str = "Return JSON only: {\"name\":string,\"fat_per_100g\":number,\"carb_per_100g\":number,\"protein_per_100g\":number,\"freeze_eligible\":boolean} for grocery item: $description"
+    let req_body: OrRequest = OrRequest {
+        model: "openrouter/auto",
+        messages: [OrMessage { role: "user", content: prompt }],
+        response_format: OrResponseFormat { type: "json_object" },
+    }
+    let req: http.ClientRequest = http.ClientRequest.post("https://openrouter.ai/api/v1/chat/completions")
+        .header("Authorization", "Bearer $api_key")
+        .header("Content-Type", "application/json")
+        .json(req_body)?
+    let res: OrBody = http.Client.execute(req)?.filter_status_ok()?.json<OrBody>()?
+    if res.choices.len() == 0 {
+        return .None
+    }
+    let content: str = res.choices[0].message.content
+    let draft: ProductDraft = std.json.parse<ProductDraft>(content) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(ProductDraft {
+        name: draft.name,
+        fat_per_100g: draft.fat_per_100g,
+        carb_per_100g: draft.carb_per_100g,
+        protein_per_100g: draft.protein_per_100g,
+        freeze_eligible: draft.freeze_eligible,
+        source: "openrouter",
+    })
+}
+
+pub fn resolve_upc(upc: str, usda_key: str, or_key: str, user_agent: str) -> Option<ProductDraft>
+    needs { http.Client }
+    fails { http.ClientError }
+{
+    let off: Option<ProductDraft> = lookup_open_food_facts(upc, user_agent)?
+    match off {
+        .Some(d) => .Some(d),
+        .None => lookup_usda_fdc(upc, usda_key)?,
+    }
+}
+
+test "off stub returns product" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v2/product/123.json", 200, r#"{"status":1,"product":{"product_name":"Test","nutriments":{"fat_100g":1,"carbohydrates_100g":2,"proteins_100g":3}}}"#)
+        let d: Option<ProductDraft> = lookup_open_food_facts("123", "SpiritCooking/1.0")?
+        assert d is .Some
+    }
+}

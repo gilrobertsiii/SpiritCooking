@@ -1,0 +1,12 @@
+/// SpiritCooking workspace — pin Blood 0.0.28 (see BLOOD_VERSION).
+Workspace {
+    grants: [
+        Grant { cap: .Clock },
+        Grant { cap: .Fs },
+        Grant { cap: .Net },
+        Grant { cap: .Random },
+        Grant { cap: .Stdio },
+        Grant { cap: .Process },
+        Grant { cap: .Scheduler },
+    ]
+}
